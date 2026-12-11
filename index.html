@@ -1405,60 +1405,188 @@
       return Array.from(map.values());
     }
 
+    function normalizeHeader(str) {
+      return normalizeText(str).replace(/[^a-z0-9]+/g, " ").trim();
+    }
+
+    function isMonetaryOrNonQtyHeader(c) {
+      return c.includes("precio") || c.includes("costo") || c.includes("valor") ||
+        c.includes("monto") || c.includes("importe") || c.includes("soles") || c.includes("usd") ||
+        c.includes("fecha") || c.includes("fec") || c.includes("hora") || c.includes("date") ||
+        c.includes("venc") || c.includes("peso") || c.includes("kg") ||
+        c.includes("barra") || c.includes("ean") || c.includes("lote") || c.includes("porcent");
+    }
+
+    function isExcludedCodeCol(c) {
+      return c.includes("barra") || c.includes("ean") || c.includes("alm") ||
+        c.includes("suc") || c.includes("tiend") || c.includes("ubic") ||
+        c.includes("zona") || c.includes("prov") || c.includes("cli") ||
+        c.includes("cat") || c.includes("lote");
+    }
+
+    function findStockTotalColumnIndex(headerCols) {
+      // 1. Prioridad estricta: Stock Total / Total Stock
+      let idx = headerCols.findIndex(c =>
+        (c === "stock total" || c === "total stock" || (c.includes("stock") && c.includes("total"))) &&
+        !isMonetaryOrNonQtyHeader(c)
+      );
+      if (idx >= 0) return idx;
+
+      // 2. Columna Total explícita (ej. "TOTAL", "TOTAL GENERAL", "CANT TOTAL")
+      idx = headerCols.findIndex(c =>
+        (c === "total" || c === "total general" || c === "total und" || c === "total unidades" ||
+          c === "cant total" || c === "cantidad total" || c === "existencia total" || c === "saldo total") &&
+        !isMonetaryOrNonQtyHeader(c)
+      );
+      if (idx >= 0) return idx;
+
+      // 3. Columna explícita de plantilla ERP ("STOCK_ERP")
+      idx = headerCols.findIndex(c => c === "stock erp" || c === "erp stock");
+      if (idx >= 0) return idx;
+
+      // 4. Respaldo final excluyendo ubicación/piso/disponible/comprometido/reservado
+      idx = headerCols.findIndex(c =>
+        (c === "stock" || c === "existencia" || c === "existencias" || c === "saldo") ||
+        (c.includes("stock") &&
+          !c.includes("dispon") &&
+          !c.includes("comprom") &&
+          !c.includes("reserv") &&
+          !c.includes("transit") &&
+          !c.includes("min") &&
+          !c.includes("max") &&
+          !isMonetaryOrNonQtyHeader(c))
+      );
+      if (idx >= 0) return idx;
+
+      return Math.min(2, Math.max(0, headerCols.length - 1));
+    }
+
     function parseFlexibleNum(raw) {
       if (raw === null || raw === undefined || raw === "") return 0;
-      if (typeof raw === "number") return Math.max(0, Math.round(raw));
-      const clean = String(raw).trim().replace(",", ".");
-      const n = Number(clean);
-      if (!Number.isNaN(n) && Number.isFinite(n)) return Math.max(0, Math.round(n));
-      return Math.max(0, parseInt(String(raw).replace(/[^0-9\-]/g, ""), 10) || 0);
+      if (typeof raw === "number") return Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+      const cleanRaw = String(raw).trim();
+      // Ignorar cadenas con formato de fecha (dd/mm/yyyy o yyyy-mm-dd)
+      if (/^\d{1,4}[/-]\d{1,2}[/-]\d{1,4}/.test(cleanRaw)) return 0;
+      const match = cleanRaw.match(/-?[0-9][0-9.,]*/);
+      if (!match) return 0;
+      const token = match[0];
+      let normalized = token;
+      if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(token)) {
+        // Miles con coma: "1,250" o "1,250.00"
+        normalized = token.replace(/,/g, "");
+      } else if (/^-?\d{1,3}(\.\d{3})+(,\d+)$/.test(token) || /^-?\d{1,3}(\.\d{3}){2,}$/.test(token)) {
+        // Miles con punto y coma decimal explícita ("1.250,50") o múltiples grupos ("1.250.000")
+        normalized = token.replace(/\./g, "").replace(",", ".");
+      } else if (/^-?\d+,\d+$/.test(token)) {
+        // Decimal con coma simple: "25,50"
+        normalized = token.replace(",", ".");
+      } else {
+        // Punto decimal estándar (incluye "10.000" -> 10.0, NO 10000)
+        normalized = token.replace(/,/g, "");
+      }
+      const n = Number(normalized);
+      return (!Number.isNaN(n) && Number.isFinite(n)) ? Math.max(0, Math.round(n)) : 0;
     }
 
     function parseTableRows(rawRows) {
       const cleanRows = (rawRows || [])
-        .map(row => Array.isArray(row) ? row.map(c => String(c ?? "").trim()) : [])
-        .filter(row => row.some(c => c.length > 0));
-      if (!cleanRows.length) return { items: [], rawRowsCount: 0 };
+        .map(row => Array.isArray(row) ? row.map(c => (typeof c === "number" ? c : String(c ?? "").trim())) : [])
+        .filter(row => row.some(c => String(c).trim().length > 0));
+      if (!cleanRows.length) return { items: [], rawRowsCount: 0, matchedStockColumn: "" };
 
+      // Evaluar las primeras 20 filas para hallar la cabecera real óptima
       let headerRowIdx = -1;
-      for (let i = 0; i < Math.min(10, cleanRows.length); i++) {
-        const cols = cleanRows[i].map(normalizeText);
-        const hits = cols.filter(c =>
-          c.includes("sku") || c.includes("cod") || c.includes("desc") ||
-          c.includes("prod") || c.includes("nom") || c.includes("stock") ||
-          c.includes("exist") || c.includes("piso") || c === "id" || c.includes("clave")
-        ).length;
-        if (hits >= 2) {
+      let bestScore = 0;
+      for (let i = 0; i < Math.min(20, cleanRows.length); i++) {
+        const cols = cleanRows[i].map(normalizeHeader);
+        const numericCells = cleanRows[i].filter(c => /^-?[0-9][0-9.,]*$/.test(String(c).trim())).length;
+        let score = (numericCells > cols.length / 2) ? -4 : 0;
+        if (cols.some(c => c === "sku" || c === "codigo" || c === "cod" || c.includes("sku") || c.includes("cod") || c.includes("clave") || c === "item" || c === "material")) score += 3;
+        if (cols.some(c => c.includes("desc") || c.includes("prod") || c.includes("nom") || c.includes("art"))) score += 3;
+        if (cols.some(c => c === "stock total" || c === "total stock" || (c.includes("stock") && c.includes("total")))) score += 5;
+        else if (cols.some(c => c === "total" || c === "stock erp" || c.includes("stock") || c.includes("exist"))) score += 2;
+        if (cols.some(c => c.includes("ubic") || c.includes("piso") || c.includes("zona") || c.includes("alma"))) score += 1;
+        if (score > bestScore && score >= 5) {
+          bestScore = score;
           headerRowIdx = i;
-          break;
         }
       }
 
       let skuIdx = 0, nameIdx = 1, stockIdx = 2, catIdx = 3, boxIdx = 4, startRow = 0;
+      let matchedStockColumn = "Columna 3";
       if (headerRowIdx >= 0) {
-        const hCols = cleanRows[headerRowIdx].map(normalizeText);
-        const idxOf = (fn, fb) => {
-          const idx = hCols.findIndex(fn);
-          return idx >= 0 ? idx : fb;
+        let rawHeader = cleanRows[headerRowIdx];
+        startRow = headerRowIdx + 1;
+
+        // Soportar encabezados combinados de 2 filas (ej. "STOCK" arriba de "DISPONIBLE | TOTAL")
+        if (headerRowIdx + 1 < cleanRows.length) {
+          const nextRow = cleanRows[headerRowIdx + 1];
+          const nextNorm = nextRow.map(normalizeHeader);
+          const looksLikeSubHeader = nextNorm.some(c =>
+            c === "disponible" || c === "total" || c === "reservado" || c === "comprometido" ||
+            c === "stock total" || c === "fisico" || c === "saldo" || c === "actual"
+          ) && !nextRow.some(c => /^\d{2,}$/.test(String(c).trim()));
+          if (looksLikeSubHeader) {
+            const colCount = Math.max(rawHeader.length, nextRow.length);
+            const merged = [];
+            let carryParent = "";
+            for (let c = 0; c < colCount; c++) {
+              const top = String(rawHeader[c] ?? "").trim();
+              const sub = String(nextRow[c] ?? "").trim();
+              if (top) carryParent = top;
+              merged[c] = (top && sub) ? `${top} ${sub}`
+                : sub ? ((c >= 2 && carryParent) ? `${carryParent} ${sub}` : sub)
+                : top;
+            }
+            rawHeader = merged;
+            startRow = headerRowIdx + 2;
+          }
+        }
+
+        const hCols = rawHeader.map(normalizeHeader);
+        const pickFirst = (fns, fb) => {
+          for (const fn of fns) {
+            const idx = hCols.findIndex(fn);
+            if (idx >= 0) return idx;
+          }
+          return fb;
         };
-        skuIdx = idxOf(c => c.includes("sku") || c.includes("cod") || c === "id" || c.includes("clave"), 0);
-        nameIdx = idxOf(c => c.includes("desc") || c.includes("nom") || c.includes("prod") || c.includes("art") || c.includes("det"), Math.min(1, hCols.length - 1));
-        stockIdx = idxOf(c => c.includes("stock") || c.includes("exist") || c.includes("piso") || (c.includes("cant") && !c.includes("caja")), Math.min(2, hCols.length - 1));
+        skuIdx = pickFirst([
+          c => c === "sku" || c === "codigo" || c === "cod" || c === "codigo sku" || c === "cod sku" || c === "cod articulo" || c === "codigo articulo",
+          c => (c.includes("sku") || c.includes("cod") || c.includes("clave")) && !isExcludedCodeCol(c),
+          c => c.includes("sku") || c.includes("cod") || c === "id" || c.includes("clave") || c === "item" || c === "material"
+        ], 0);
+        nameIdx = pickFirst([
+          c => (c.includes("desc") || c.includes("nom") || c.includes("prod") || c.includes("art") || c.includes("det")) && !c.includes("cod"),
+          c => c.includes("desc") || c.includes("nom") || c.includes("prod")
+        ], Math.min(1, hCols.length - 1));
+        stockIdx = findStockTotalColumnIndex(hCols);
         catIdx = hCols.findIndex(c => c.includes("cat") || c.includes("rubro") || c.includes("fam") || c.includes("linea"));
         boxIdx = hCols.findIndex(c => c.includes("caja") || c.includes("uxc") || c.includes("empaq"));
-        startRow = headerRowIdx + 1;
+        matchedStockColumn = String(rawHeader[stockIdx] ?? "").trim() || "Stock Total";
       }
 
       const out = [];
       let rawCount = 0;
       for (let r = startRow; r < cleanRows.length; r++) {
         const cols = cleanRows[r];
-        const sku = (cols[skuIdx] || "").trim();
-        const name = (cols[nameIdx] || "").trim();
+        const sku = String(cols[skuIdx] ?? "").trim();
+        const name = String(cols[nameIdx] ?? "").trim();
         if (!sku && !name) continue;
+
+        const normSku = normalizeHeader(sku);
+        const normName = normalizeHeader(name);
+        // Omitir encabezados repetidos y filas de cierre/totales
+        if ((normSku === "sku" || normSku === "codigo" || normSku === "cod") &&
+          (normName.includes("desc") || normName.includes("prod"))) {
+          continue;
+        }
+        if (normSku === "total" || normSku === "total general" || normSku === "subtotal" || normSku === "suma") continue;
+        if (!sku && (normName.startsWith("total") || normName.startsWith("subtotal") || normName.startsWith("suma"))) continue;
+
         rawCount++;
         const stockErp = parseFlexibleNum(cols[stockIdx]);
-        const rawCat = catIdx >= 0 ? (cols[catIdx] || "").trim() : "";
+        const rawCat = catIdx >= 0 ? String(cols[catIdx] ?? "").trim() : "";
         const unitsPerBox = boxIdx >= 0 ? Math.max(1, parseFlexibleNum(cols[boxIdx]) || 1) : 1;
         const finalName = name || sku;
         out.push({
@@ -1469,7 +1597,7 @@
           unitsPerBox
         });
       }
-      return { items: consolidateBySku(out), rawRowsCount: rawCount };
+      return { items: consolidateBySku(out), rawRowsCount: rawCount, matchedStockColumn };
     }
 
     function splitDelimitedLine(line, delim) {
@@ -1492,7 +1620,7 @@
 
     function parseErpText(rawText) {
       const trimmed = String(rawText || "").trim().replace(/^\uFEFF/, "");
-      if (!trimmed) return { items: [], rawRowsCount: 0 };
+      if (!trimmed) return { items: [], rawRowsCount: 0, matchedStockColumn: "" };
       if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
         try {
           const parsed = JSON.parse(trimmed);
@@ -1500,18 +1628,18 @@
           const out = arr.map((obj, i) => ({
             sku: String(obj.sku || obj.codigo || obj.code || `ERP-${i + 1}`).trim(),
             name: String(obj.name || obj.descripcion || obj.producto || "").trim(),
-            stockErp: parseFlexibleNum(obj.stockErp ?? obj.stock ?? obj.existencia ?? 0),
+            stockErp: parseFlexibleNum(obj.stockTotal ?? obj.stockErp ?? obj.stock ?? obj.existencia ?? 0),
             category: String(obj.category || obj.categoria || ""),
             unitsPerBox: Math.max(1, parseFlexibleNum(obj.unitsPerBox ?? obj.cantidadPorCaja ?? obj.uxc ?? 1) || 1)
           }));
-          return { items: consolidateBySku(out), rawRowsCount: arr.length };
+          return { items: consolidateBySku(out), rawRowsCount: arr.length, matchedStockColumn: "JSON" };
         } catch (_e) {
-          return { items: [], rawRowsCount: 0 };
+          return { items: [], rawRowsCount: 0, matchedStockColumn: "" };
         }
       }
 
       const lines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      if (!lines.length) return { items: [], rawRowsCount: 0 };
+      if (!lines.length) return { items: [], rawRowsCount: 0, matchedStockColumn: "" };
       const first = lines[0];
       const delim = first.includes("\t") ? "\t"
         : (first.split(";").length >= first.split(",").length && first.includes(";")) ? ";"
@@ -1526,14 +1654,15 @@
         return parseErpText(txt);
       }
 
-      // SheetJS en memoria para .xlsx, .xls y .csv
+      // SheetJS en memoria (raw: true conserva números exactos sin truncar separadores de miles)
       if (window.XLSX && (name.endsWith(".xlsx") || name.endsWith(".xls") || name.endsWith(".csv"))) {
         try {
           const buf = await file.arrayBuffer();
           const wb = window.XLSX.read(buf, { type: "array" });
-          const firstSheet = wb.Sheets[wb.SheetNames[0]];
-          if (firstSheet) {
-            const rows = window.XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: "" });
+          for (const sheetName of wb.SheetNames) {
+            const sheet = wb.Sheets[sheetName];
+            if (!sheet) continue;
+            const rows = window.XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: "" });
             const res = parseTableRows(rows);
             if (res.items.length > 0) return res;
           }
@@ -1793,15 +1922,36 @@
       }
     }
 
-    async function saveConsolidatedErpCatalog(items, rawRowsCount = items.length) {
+    async function saveConsolidatedErpCatalog(items, rawRowsCount = items.length, matchedStockCol = "") {
       if (!items.length) {
         showToast("No se detectaron artículos válidos (.xlsx, .xls, .csv, .json)");
         return;
       }
       state.erpCatalog = items;
+      state.erpImportInfo = {
+        col: matchedStockCol || "Stock Total",
+        rawRows: rawRowsCount,
+        uniqueSkus: items.length,
+        sample: items.slice(0, 3)
+      };
+
+      // Sincronizar stockErp de productos ya guardados con el catálogo ERP recién importado
+      const erpBySku = new Map(items.map(it => [it.sku.trim().toUpperCase(), it]));
+      const changedProducts = [];
+      state.products = state.products.map(p => {
+        const match = erpBySku.get(p.sku.trim().toUpperCase());
+        if (match && p.stockErp !== match.stockErp) {
+          const updated = { ...p, stockErp: match.stockErp };
+          changedProducts.push(updated);
+          return updated;
+        }
+        return p;
+      });
+
       await saveErpToIndexedDbSilent(items);
       render();
 
+      const colHint = matchedStockCol ? ` · Col: ${matchedStockCol}` : "";
       try {
         const colRef = collection(db, COL_ERP);
         const existing = await getDocs(colRef).catch(() => ({ docs: [] }));
@@ -1825,15 +1975,22 @@
         for (const d of existing.docs) {
           if (!kept.has(d.id)) batch.delete(d.ref);
         }
+        for (const cp of changedProducts.slice(0, 150)) {
+          batch.update(doc(db, COL_PRODUCTS, cp.id), {
+            stockErp: cp.stockErp,
+            updatedAt: serverTimestamp()
+          });
+        }
         await batch.commit();
-        showToast(`ERP consolidado en la nube: ${items.length} SKUs (de ${rawRowsCount} filas)`);
+        showToast(`ERP consolidado en la nube: ${items.length} SKUs (de ${rawRowsCount} filas${colHint})`);
       } catch (_err) {
-        showToast(`ERP consolidado en memoria/IndexedDB: ${items.length} SKUs`);
+        showToast(`ERP consolidado local: ${items.length} SKUs (de ${rawRowsCount} filas${colHint})`);
       }
     }
 
     async function clearErpCatalogAll() {
       state.erpCatalog = [];
+      state.erpImportInfo = null;
       await clearErpIndexedDbSilent();
       try {
         const snap = await getDocs(collection(db, COL_ERP));
@@ -1865,7 +2022,7 @@
         const primary = locs[0];
         const erpMatch = erpBySku.get(skuKey);
         const maxErp = Math.max(...locs.map(l => l.stockErp));
-        const effectiveStockErp = erpMatch ? Math.max(erpMatch.stockErp, maxErp) : maxErp;
+        const effectiveStockErp = erpMatch ? erpMatch.stockErp : maxErp;
         const totalPhysicalUnits = locs.reduce((s, l) => s + l.totalUnidades, 0);
         const totalBoxes = locs.reduce((s, l) => s + l.cajas, 0);
         const totalLoose = locs.reduce((s, l) => s + l.unidadesSueltas, 0);
@@ -2356,9 +2513,9 @@
       document.getElementById("pasteCancelBtn").onclick = closeDialogModal;
       document.getElementById("pasteConfirmBtn").onclick = async () => {
         const text = document.getElementById("pasteErpArea").value;
-        const { items, rawRowsCount } = parseErpText(text);
+        const { items, rawRowsCount, matchedStockColumn } = parseErpText(text);
         closeDialogModal();
-        await saveConsolidatedErpCatalog(items, rawRowsCount);
+        await saveConsolidatedErpCatalog(items, rawRowsCount, matchedStockColumn);
       };
     }
 
@@ -2368,6 +2525,7 @@
       const first = group ? group.primary : null;
       state.editorState = {
         isEditing: Boolean(group),
+        suppressSuggestions: false,
         originalLocations: group ? group.locations : [],
         sku: first ? first.sku : "",
         name: first ? first.name : "",
@@ -2423,7 +2581,7 @@
       const quiebrePiso = stockErpNum - totalFisico;
 
       const query = ed.name.trim() || ed.sku.trim();
-      const suggestions = (!ed.isEditing && query.length >= 2) ? predictErpMatches(query, 5) : [];
+      let currentSuggestions = (!ed.isEditing && !ed.suppressSuggestions && query.length >= 2) ? predictErpMatches(query, 5) : [];
 
       sheet.innerHTML = `
         <!-- 1. Encabezado -->
@@ -2453,7 +2611,7 @@
           </div>
 
           <div id="edErpSuggestionsWrap">
-            ${renderErpSuggestionsHtml(suggestions)}
+            ${renderErpSuggestionsHtml(currentSuggestions)}
           </div>
         </div>
 
@@ -2583,14 +2741,14 @@
       const bindErpSuggestionClicks = () => {
         erpSugWrap.querySelectorAll("[data-erp-idx]").forEach(btn => {
           btn.onclick = () => {
-            const q = ed.name.trim() || ed.sku.trim();
-            const item = predictErpMatches(q, 5)[Number(btn.dataset.erpIdx)];
+            const item = currentSuggestions[Number(btn.dataset.erpIdx)];
             if (!item) return;
             ed.sku = item.sku;
             ed.name = item.name;
             ed.stockErp = String(item.stockErp);
             ed.category = predictCategory(item.name, item.category);
             if (ed.locations.length) ed.locations[0].perBox = String(Math.max(1, item.unitsPerBox || 1));
+            ed.suppressSuggestions = true;
             renderEditorModal();
           };
         });
@@ -2600,15 +2758,20 @@
         sheet.querySelector(".sku-pill").textContent = ed.sku.trim().toUpperCase() || "SKU";
         sheet.querySelector(".sku-pill").nextElementSibling.textContent = ed.name.trim() || "Nuevo producto";
         const q = ed.name.trim() || ed.sku.trim();
-        const sugs = (!ed.isEditing && q.length >= 2) ? predictErpMatches(q, 5) : [];
-        erpSugWrap.innerHTML = renderErpSuggestionsHtml(sugs);
+        currentSuggestions = (!ed.isEditing && !ed.suppressSuggestions && q.length >= 2) ? predictErpMatches(q, 5) : [];
+        erpSugWrap.innerHTML = renderErpSuggestionsHtml(currentSuggestions);
         bindErpSuggestionClicks();
         refreshTotalsOnly();
       };
 
-      skuInput.oninput = (e) => { ed.sku = e.target.value; updateHeaderAndSuggestions(); };
+      skuInput.oninput = (e) => {
+        ed.sku = e.target.value;
+        ed.suppressSuggestions = false;
+        updateHeaderAndSuggestions();
+      };
       nameInput.oninput = (e) => {
         ed.name = e.target.value;
+        ed.suppressSuggestions = false;
         ed.category = predictCategory(ed.name);
         updateHeaderAndSuggestions();
       };
@@ -3181,7 +3344,13 @@
               <div class="section-eyebrow">CATÁLOGO ERP (NUBE + INDEXEDDB)</div>
               <h3 style="margin:0;font-size:16px;">Catálogo Consolidado (${state.erpCatalog.length} SKUs)</h3>
             </div>
-            <p class="page-sub">Lee archivos .xlsx, .xls y .csv en memoria con SheetJS, consolida por SKU y guarda en ${COL_ERP} + IndexedDB (cero localStorage).</p>
+            <p class="page-sub">Lee archivos .xlsx, .xls y .csv en memoria con SheetJS, prioriza Stock Total, consolida por SKU sin importar ubicación y guarda en ${COL_ERP} + IndexedDB.</p>
+            ${state.erpCatalog.length ? `
+              <div class="note-box">
+                ${state.erpImportInfo ? `<strong>Columna leída:</strong> ${escapeHtml(state.erpImportInfo.col)} (${state.erpImportInfo.rawRows} filas → ${state.erpImportInfo.uniqueSkus} SKUs)<br/>` : ""}
+                <strong>Muestra:</strong> ${state.erpCatalog.slice(0, 3).map(it => `${escapeHtml(it.sku)}: ${it.stockErp} u.`).join(" · ")}
+              </div>
+            ` : ""}
             <input type="file" id="erpFileInput" accept=".xlsx,.xls,.csv,.tsv,.txt,.json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" style="display:none;" />
             <div class="row-2col">
               <button id="btnImportErpFile" class="btn btn-primary">Excel / CSV</button>
@@ -3224,9 +3393,9 @@
         const f = e.target.files?.[0];
         if (!f) return;
         showToast("Leyendo archivo ERP en memoria...");
-        const { items, rawRowsCount } = await parseErpFileInMemory(f);
+        const { items, rawRowsCount, matchedStockColumn } = await parseErpFileInMemory(f);
         erpFileInp.value = "";
-        await saveConsolidatedErpCatalog(items, rawRowsCount);
+        await saveConsolidatedErpCatalog(items, rawRowsCount, matchedStockColumn);
       };
       document.getElementById("btnPasteErp").onclick = openPasteErpDialog;
       document.getElementById("btnLoadSampleErp").onclick = async () => {
@@ -3238,8 +3407,8 @@
           "LAC-088,Leche Evaporada Entera 400g,180,Lácteos y Refrigerados,24",
           "SNK-052,Galleta Chocolate Clasica Pack,210,Snacks y Dulces,30"
         ].join("\n");
-        const { items, rawRowsCount } = parseErpText(sample);
-        await saveConsolidatedErpCatalog(items, rawRowsCount);
+        const { items, rawRowsCount, matchedStockColumn } = parseErpText(sample);
+        await saveConsolidatedErpCatalog(items, rawRowsCount, matchedStockColumn);
       };
       const clr = document.getElementById("btnClearErp");
       if (clr) {
